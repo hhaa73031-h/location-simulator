@@ -1,5 +1,6 @@
 package app.locationsimulator
 
+import android.app.ActivityManager
 import android.content.Context
 import android.graphics.Color
 import android.os.Bundle
@@ -30,6 +31,9 @@ internal class GlobalMap(
     private val onZoomIdle: (Double) -> Unit = {}
 ) : MapPreview {
     companion object {
+        fun supported(context: Context): Boolean =
+            context.getSystemService(ActivityManager::class.java).deviceConfigurationInfo.reqGlEsVersion >= 0x30000
+
         private const val BASE_STYLE = "https://tiles.openfreemap.org/styles/liberty"
         private const val STOPS = "simulation-stops"
         private const val TRACK = "simulation-track"
@@ -49,6 +53,7 @@ internal class GlobalMap(
     override val view: MapView
 
     init {
+        check(supported(context))
         MapLibre.getInstance(context.applicationContext)
         val options = MapLibreMapOptions.createFromAttributes(context)
             .textureMode(true)

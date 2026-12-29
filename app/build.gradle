@@ -16,8 +16,8 @@ android {
         applicationId 'app.locationsimulator'
         minSdk 26
         targetSdk 35
-        versionCode 14
-        versionName '0.3.6'
+        versionCode 16
+        versionName '0.3.8'
         manifestPlaceholders.tencentMapSdkKey = ''
         buildConfigField 'boolean', 'HAS_TENCENT_MAP', 'false'
     }
@@ -39,7 +39,7 @@ android {
 kotlin { jvmToolchain(17) }
 
 dependencies {
-    implementation 'org.maplibre.gl:android-sdk:13.8.1'
+    implementation 'org.maplibre.gl:android-sdk-opengl:13.8.1'
     implementation 'com.tencent.map:tencent-map-vector-sdk:6.17.0.261204.4448ae85.249141535.full'
     implementation 'com.tencent.openmap:foundation:0.9.2.2a384ec'
     implementation 'androidx.customview:customview:1.2.0'

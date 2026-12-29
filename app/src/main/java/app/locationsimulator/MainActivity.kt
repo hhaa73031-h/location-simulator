@@ -21,6 +21,10 @@ import android.widget.*
 import java.util.Locale
 
 class MainActivity : Activity() {
+    private companion object {
+        const val OVERLAY_PERMISSION = 3
+    }
+
     private val green = Color.rgb(18, 107, 88)
     private val ink = Color.rgb(24, 45, 39)
     private val points = mutableListOf<Point>()
@@ -42,6 +46,13 @@ class MainActivity : Activity() {
     private var mapGeneration = 0
     private var pickedName: String? = null
     private val mapPrefs by lazy { getSharedPreferences("map_consents", MODE_PRIVATE) }
+    private val playbackPrefs by lazy { getSharedPreferences("playback_preferences", MODE_PRIVATE) }
+    private val globalMapAvailable by lazy { GlobalMap.supported(this) }
+    private val libraryUiDelegate = lazy {
+        RouteLibraryUi(this, { startPlayback(routeId = it) }, ::active,
+            { PlaybackService.state.historyId }, ::message)
+    }
+    private val libraryUi by libraryUiDelegate
     private val mainland by lazy {
         runCatching { assets.open("mainland_map_region.json").bufferedReader().use { MainlandMapRegion(it.readText()) } }
             .getOrNull()
@@ -77,6 +88,10 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        pendingJoystickPermission = savedInstanceState?.getBoolean("joystick_permission") ?: false
+        pendingRoutePermission = savedInstanceState?.getLong("route_permission") ?: 0
+        askedNotifications = savedInstanceState?.getBoolean("asked_notifications") ?: false
+        savedInstanceState?.getLong("gpx_export_id")?.takeIf { it != 0L }?.let { libraryUi.exportId = it }
         savedInstanceState?.getDoubleArray("points")?.asList()?.chunked(2)?.forEach {
             points.add(Point(it[0], it[1]))
         }
@@ -170,7 +185,7 @@ class MainActivity : Activity() {
             inputType = android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL
             setSingleLine()
             hint = "速度"
-            setText(savedInstanceState?.getString("speed") ?: "5")
+            setText(savedInstanceState?.getString("speed") ?: playbackPrefs.getString("recent_speed", "5"))
             textSize = 15f
             minHeight = dp(48)
             contentDescription = "速度，单位公里每小时"
@@ -187,7 +202,7 @@ class MainActivity : Activity() {
         start = button(startRow, "开始模拟") { startPlayback() }.also { markPrimary(it) }
         val controls = if (compact) row(content) else startRow
         pause = button(controls, "暂停") {
-            val action = if (PlaybackService.state.label == "已暂停") "resume" else "pause"
+            val action = if (PlaybackService.state.paused) "resume" else "pause"
             startService(Intent(this, PlaybackService::class.java).setAction(action))
         }
         stop = button(controls, "停止") {
@@ -214,6 +229,10 @@ class MainActivity : Activity() {
         outState.putDouble("map_zoom", lastZoom)
         outState.putString("place_name", pickedName)
         outState.putString("speed", speed.text.toString())
+        outState.putBoolean("joystick_permission", pendingJoystickPermission)
+        outState.putLong("route_permission", pendingRoutePermission)
+        outState.putBoolean("asked_notifications", askedNotifications)
+        if (libraryUiDelegate.isInitialized()) outState.putLong("gpx_export_id", libraryUi.exportId)
     }
     override fun onStart() {
         super.onStart()
@@ -238,17 +257,17 @@ class MainActivity : Activity() {
         fixedMode.isEnabled = !active()
         routeMode.isEnabled = !active()
         stop.isEnabled = active()
-        pause.isEnabled = pathMode && active() && info.label != "已到达终点"
-        pause.showText(if (info.label == "已暂停") "继续" else "暂停")
+        pause.isEnabled = info.canPause
+        pause.showText(if (info.paused) "继续" else "暂停")
         start.isEnabled = !active() && !planning && points.size >= if (pathMode) 2 else 1
         planButton.isEnabled = pathMode && points.size > 1 && !active() && !planning
         planButton.showText(if (planning) "规划中…" else "步行规划")
         speed.isEnabled = pathMode && !active()
-        speedPreset.isEnabled = speed.isEnabled
+        speedPreset.isEnabled = speed.isEnabled || info.routeSpeedKmh != null
         routeOptions.visibility = if (pathMode) View.VISIBLE else View.GONE
-        pause.visibility = if (pathMode) View.VISIBLE else View.GONE
+        pause.visibility = if (pathMode || info.canPause) View.VISIBLE else View.GONE
         val kmh = TravelSpeed.parse(speed.text.toString())
-        speedPreset.showText(TravelSpeed.entries.firstOrNull { it.kmh == kmh }?.label ?: "自定义")
+        speedPreset.showText(if (info.routeSpeedKmh != null) "实时调速" else TravelSpeed.entries.firstOrNull { it.kmh == kmh }?.label ?: "自定义")
         precisePick.isEnabled = !active() && points.isNotEmpty()
         precisePick.alpha = if (precisePick.isEnabled) 1f else .55f
         progress.progress = info.progress
@@ -356,7 +375,9 @@ class MainActivity : Activity() {
         }.start()
     }
 
-    private fun startPlayback() {
+    private fun startPlayback(joystick: Boolean = false, routeId: Long = 0) {
+        if (joystick && active()) return openFloatingControls()
+        if (active()) return message("请先停止当前模拟")
         val location = getSystemService(LocationManager::class.java)
         val enabled = if (Build.VERSION.SDK_INT >= 28) location.isLocationEnabled
             else location.isProviderEnabled(LocationManager.GPS_PROVIDER) || location.isProviderEnabled(LocationManager.NETWORK_PROVIDER)
@@ -367,29 +388,66 @@ class MainActivity : Activity() {
         if (allowed != AppOpsManager.MODE_ALLOWED) return message("请在开发者选项选择「定位模拟」")
         if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED &&
             checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            pendingJoystickPermission = joystick
+            pendingRoutePermission = routeId
             requestPermissions(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION), 1)
             return
         }
         if (Build.VERSION.SDK_INT >= 33 && !askedNotifications &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             askedNotifications = true
+            pendingJoystickPermission = joystick
+            pendingRoutePermission = routeId
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2)
             return
         }
-        val kmh = if (pathMode) TravelSpeed.parse(speed.text.toString()) else 0.0
+        if (routeId != 0L) {
+            runCatching { PlaybackService.startSaved(this, routeId) }
+                .onFailure { message("无法打开路线，请重试") }
+            return
+        }
+        val kmh = if (pathMode && !joystick) TravelSpeed.parse(speed.text.toString()) else 0.0
         if (kmh == null) return message("速度范围为 0.1–350 km/h")
-        val geometry = planned.ifEmpty { points }.toList()
+        val geometry = if (joystick) points.take(1) else planned.ifEmpty { points }.toList()
         if (geometry.isEmpty()) return
-        if (pathMode && Route(geometry).length == 0.0) return message("请选择两个不同的路线点")
+        if (pathMode && !joystick && Route(geometry).length == 0.0) return message("请选择两个不同的路线点")
         syncMap(focus = geometry.first(), anchor = geometry.first())
-        runCatching { PlaybackService.start(this, geometry, kmh / 3.6) }
+        runCatching { PlaybackService.start(this, geometry, kmh / 3.6, joystick) }
+            .onSuccess { if (pathMode && !joystick) rememberSpeed(speed.text.toString()) }
             .onFailure { message("无法启动定位模拟，请检查系统设置") }
     }
 
     private var askedNotifications = false
+    private var pendingJoystickPermission = false
+    private var pendingRoutePermission = 0L
     override fun onRequestPermissionsResult(code: Int, permissions: Array<String>, results: IntArray) {
         super.onRequestPermissionsResult(code, permissions, results)
-        if (code == 2 || code == 1 && results.any { it == PackageManager.PERMISSION_GRANTED }) startPlayback()
+        if (code != 1 && code != 2) return
+        val joystick = pendingJoystickPermission
+        val routeId = pendingRoutePermission
+        pendingJoystickPermission = false
+        pendingRoutePermission = 0
+        if (code == 2 || results.any { it == PackageManager.PERMISSION_GRANTED }) startPlayback(joystick, routeId)
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        val document = data?.data
+        if (resultCode == RESULT_OK && document != null) {
+            when (requestCode) {
+                RouteLibraryUi.IMPORT -> libraryUi.import(document)
+                RouteLibraryUi.EXPORT -> libraryUi.export(document)
+            }
+        }
+        if (requestCode == OVERLAY_PERMISSION) {
+            handler.post {
+                if (!isFinishing && !isDestroyed) {
+                    if (Settings.canDrawOverlays(this)) openFloatingControls()
+                    else message("请在系统设置中允许「定位模拟」显示在其他应用上层")
+                }
+            }
+        }
     }
 
     private fun active() = PlaybackService.state.point != null
@@ -415,6 +473,12 @@ class MainActivity : Activity() {
         })
         if (!force && preview != null && tencentVisible == useTencent) {
             focus?.let { preview?.focus(it, zoom) }
+            return
+        }
+
+        if (!useTencent && !globalMapAvailable) {
+            if (preview != null) { mapGeneration++; removeMap() }
+            showMapStatus("底图不可用，可手动输入坐标或打开路线库")
             return
         }
 
@@ -454,7 +518,7 @@ class MainActivity : Activity() {
                 }, onZoomIdle = { value -> if (generation == mapGeneration) lastZoom = value })
             }
         }.getOrElse {
-            if (useTencent) fallBackToGlobal("腾讯地图启动失败") else showMapStatus("地图未能启动，点此重试")
+            if (useTencent) fallBackToGlobal("腾讯地图启动失败") else showMapStatus("底图无法启动，可手动输入坐标或打开路线库")
             return
         }
         preview = created
@@ -517,11 +581,26 @@ class MainActivity : Activity() {
     }
 
     private fun chooseSpeed() {
+        val current = PlaybackService.state.routeSpeedKmh
         val presets = TravelSpeed.entries
         val options = presets.map { it.description } + "自定义速度"
         AlertDialog.Builder(this).setTitle("行进速度").setItems(options.toTypedArray()) { _, index ->
             if (index < presets.size) {
-                speed.setText(presets[index].kmh.toInt().toString())
+                val value = presets[index].kmh.toInt().toString()
+                if (current == null) speed.setText(value) else applyRouteSpeed(value)
+            } else if (current != null) {
+                val input = EditText(this).apply {
+                    inputType = android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL
+                    setText(String.format(Locale.ROOT, "%.2f", current).trimEnd('0').trimEnd('.'))
+                }
+                val dialog = AlertDialog.Builder(this).setTitle("行进速度（km/h）").setView(input)
+                    .setNegativeButton("取消", null).setPositiveButton("应用", null).create()
+                dialog.setOnShowListener {
+                    dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                        if (applyRouteSpeed(input.text.toString())) dialog.dismiss() else input.error = "速度范围为 0.1–350 km/h"
+                    }
+                }
+                dialog.show()
             } else {
                 speed.requestFocus()
                 speed.selectAll()
@@ -531,6 +610,20 @@ class MainActivity : Activity() {
                 }
             }
         }.show()
+    }
+
+    private fun applyRouteSpeed(value: String): Boolean {
+        val kmh = TravelSpeed.parse(value) ?: return false
+        if (PlaybackService.state.canPause) {
+            runCatching { PlaybackService.changeSpeed(this, kmh) }
+                .onSuccess { rememberSpeed(value) }
+                .onFailure { message("无法调整当前速度，请重试") }
+        }
+        return true
+    }
+
+    private fun rememberSpeed(value: String) {
+        playbackPrefs.edit().putString("recent_speed", value.trim()).apply()
     }
 
     private var mapVisible = false
@@ -554,6 +647,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        if (libraryUiDelegate.isInitialized()) libraryUi.close()
         removeMap()
         super.onDestroy()
     }
@@ -596,14 +690,44 @@ class MainActivity : Activity() {
     }
 
     private fun showTools() {
-        showMenu("工具与设置", listOf(
-            "定位诊断" to ::showDiagnostics,
-            "开发者选项" to {
+        showMenu("工具与设置", buildList {
+            add("悬浮控制" to ::openFloatingControls)
+            add("本地路线库" to libraryUi::show)
+            add("保存当前点位或路线" to ::saveDraft)
+            if (PlaybackService.state.routeSpeedKmh != null) add("实时调速" to ::chooseSpeed)
+            add("播放记录" to libraryUi::showHistory)
+            add("定位诊断" to ::showDiagnostics)
+            add("开发者选项" to {
                 runCatching { startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)) }
                     .onFailure { startActivity(Intent(Settings.ACTION_SETTINGS)) }
-            },
-            "重新加载底图" to ::retryMap
-        ))
+            })
+            add("重新加载底图" to ::retryMap)
+        })
+    }
+
+    private fun saveDraft() {
+        if (points.isEmpty()) return message("请先选定点位或路线")
+        val kmh = if (pathMode && points.size > 1) TravelSpeed.parse(speed.text.toString()) else TravelSpeed.WALK.kmh
+        if (kmh == null) return message("速度范围为 0.1–350 km/h")
+        val name = pickedName?.trim()?.take(80)?.takeIf { it.isNotEmpty() } ?: if (points.size == 1) "常用点位" else "新路线"
+        libraryUi.edit(SavedRoute(name, points.map { Waypoint(it) }, planned, kmh))
+    }
+
+    @Suppress("DEPRECATION")
+    private fun openFloatingControls() {
+        if (!active() && points.isEmpty()) return message("请先选一个摇杆起点")
+        if (!Settings.canDrawOverlays(this)) {
+            val settings = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.fromParts("package", packageName, null))
+            runCatching { startActivityForResult(settings, OVERLAY_PERMISSION) }
+                .onFailure { message("请在系统设置中允许「定位模拟」显示在其他应用上层") }
+            return
+        }
+        if (active()) {
+            runCatching { PlaybackService.showFloating(this) }
+                .onFailure { message("无法打开悬浮窗，请重试") }
+        } else {
+            startPlayback(joystick = true)
+        }
     }
 
     private fun showMenu(title: String, items: List<Pair<String, () -> Unit>>) {
